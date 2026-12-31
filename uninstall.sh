@@ -1,16 +1,21 @@
 #!/system/bin/sh
-# 卸载：停 daemon、恢复系统策略、清日志
-BASE=/data/local/DshaKeepalive
-PKG=dsh.android.client
+# dsha_keepalive v4.0.0 - uninstall
+# 卸载：读配置（不硬编码 PKG）-> 停守护 -> 迁回 App -> 还原全部系统改动 -> 删除 BASE
+MODDIR=${0%/*}
+[ "$MODDIR" = "$0" ] && MODDIR=.
+. "$MODDIR/common.sh"
 
-if [ -f "$BASE/keepalived.pid" ]; then
-    kill "$(cat "$BASE/keepalived.pid")" 2>/dev/null
-    rm -f "$BASE/keepalived.pid"
+umask 077 2>/dev/null
+
+config_defaults
+if ! config_load "$MODDIR/config.sh"; then
+    echo "dsha_keepalive: 警告：config.sh 读取或校验失败，按默认配置还原"
 fi
-pkill -f keepalived.sh 2>/dev/null
 
-for op in RUN_IN_BACKGROUND RUN_ANY_IN_BACKGROUND START_FOREGROUND WAKE_LOCK; do
-    cmd appops set "$PKG" "$op" default >/dev/null 2>&1
-done
-dumpsys deviceidle whitelist "-$PKG" >/dev/null 2>&1
-rm -rf "$BASE"
+log_line uninstall "uninstall start: stop daemon, release app, restore system state"
+stop_daemon
+release_app || true
+restore_all
+rm -rf "$BASE" 2>/dev/null
+echo "dsha_keepalive: 已停止守护、迁回 App 进程、还原系统策略并删除 $BASE"
+exit 0

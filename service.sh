@@ -1,99 +1,59 @@
 #!/system/bin/sh
-# dsha_keepalive v3 - late_start service：等开机 -> 起 keepalived -> 回写状态到 module.prop
-
+# dsha_keepalive v4.0.0 - late_start service
+# 等 sys.boot_completed（最多 600 秒）后总是启动 watchdog；
+# 是否真正保护由 worker 每轮按 ENABLED / .paused 决定（不看 ENABLED 启动，保证双向切换生效）。
 MODDIR=${0%/*}
-[ -f "$MODDIR/config.sh" ] && . "$MODDIR/config.sh"
-BASE=${BASE:-/data/local/DshaKeepalive}
-PKG=${PKG:-dsh.android.client}
-DAEMON_MODE=${DAEMON_MODE:-1}
-ENABLED=${ENABLED:-1}
-LOG=$BASE/Logs/keepalive.log
-PIDFILE=$BASE/keepalived.pid
+[ "$MODDIR" = "$0" ] && MODDIR=.
+. "$MODDIR/common.sh"
 
-mkdir -p "$BASE/Logs" 2>/dev/null
-exec >>"$LOG" 2>&1
-
-log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [service] $*"; }
-
-VERSION=$(sed -n 's/^version=//p' "$MODDIR/module.prop" 2>/dev/null | head -n1)
-VERSIONCODE=$(sed -n 's/^versionCode=//p' "$MODDIR/module.prop" 2>/dev/null | head -n1)
-VERSION=${VERSION:-v0.0.0}
-VERSIONCODE=${VERSIONCODE:-0}
-
-update_prop() {
-    cat >"$MODDIR/module.prop" <<EOF
-id=dsha_keepalive
-name=DSHA: Daemon & Keep-Alive
-version=$VERSION
-versionCode=$VERSIONCODE
-author=远方缘分的天空
-description=$*
-EOF
-}
-
-daemon_alive() {
-    [ -f "$PIDFILE" ] || return 1
-    p=$(cat "$PIDFILE" 2>/dev/null)
-    [ -n "$p" ] && kill -0 "$p" 2>/dev/null
-}
-
-# 版本变了或残留进程存在时，先结束旧守护，避免继续跑旧代码
-for d in /proc/[0-9]*; do
-    [ -r "$d/cmdline" ] || continue
-    tr '\000' ' ' <"$d/cmdline" 2>/dev/null | grep -q "dsha_keepalive/keepalived.sh" || continue
-    pid="${d#/proc/}"
-    [ "$pid" = "$(cat "$PIDFILE" 2>/dev/null)" ] || continue
-    kill "$pid" 2>/dev/null && log "killed stale keepalived pid=$pid"
-done
-rm -f "$PIDFILE"
-
-log "service.sh start"
-
-i=0
-while [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ]; do
-    sleep 1
-    i=$((i + 1))
-    [ "$i" -gt 600 ] && {
-        log "boot_completed timeout"
+_boot_tries=0
+while [ "$(getprop sys.boot_completed 2>/dev/null | tr -d ' \r\n')" != "1" ]; do
+    if [ "$_boot_tries" -ge 600 ]; then
         break
-    }
-done
-log "boot completed"
-
-if [ "$ENABLED" != "1" ]; then
-    log "ENABLED=0, module disabled, not starting daemon"
-    update_prop "已停用 (config.sh ENABLED=0)"
-    exit 0
-fi
-if daemon_alive; then
-    log "daemon already running (PID $(cat "$PIDFILE"))"
-else
-    if [ "$DAEMON_MODE" = "1" ]; then
-        if command -v setsid >/dev/null 2>&1; then
-            setsid sh "$MODDIR/keepalived.sh" >/dev/null 2>&1 &
-        else
-            sh "$MODDIR/keepalived.sh" >/dev/null 2>&1 &
-        fi
-        echo $! >"$PIDFILE"
-        log "daemon launched, PID $(cat "$PIDFILE")"
-        sleep 5
-        daemon_alive || log "WARNING: daemon died right after launch"
-    else
-        log "DAEMON_MODE=0, one-shot only"
-        sh "$MODDIR/keepalived.sh" --once >/dev/null 2>&1
     fi
-fi
+    sleep 1
+    _boot_tries=$((_boot_tries + 1))
+done
 
-sleep 3
-APP_PID=$(pidof "$PKG" 2>/dev/null)
-DPID=$(cat "$PIDFILE" 2>/dev/null)
-PH=$(dumpsys activity 2>/dev/null | grep -m1 "max_phantom_processes=" | cut -d= -f2)
-DFG=🔴
-[ "$(dumpsys activity services "$PKG" 2>/dev/null | grep -c 'isForeground=true')" -gt 0 ] && DFG=🟢
+umask 077 2>/dev/null
+ensure_base
 
-if daemon_alive; then
-    update_prop "Daemon: 🟢 Running (PID ${DPID}) | App: $( [ -n "$APP_PID" ] && echo "🟢 ${APP_PID}" || echo '🔴 Down') | FGS: ${DFG} | Phantom: ${PH}"
+if [ "$(getprop sys.boot_completed 2>/dev/null | tr -d ' \r\n')" = "1" ]; then
+    log_line service "service.sh start: sys.boot_completed=1 (waited ${_boot_tries}s)"
 else
-    update_prop "Daemon: 🔴 Not Running | App: $( [ -n "$APP_PID" ] && echo "🟢 ${APP_PID}" || echo '🔴 Down')"
+    log_line service "service.sh start: sys.boot_completed timeout after ${_boot_tries}s, continue"
 fi
-log "module.prop updated"
+
+config_defaults
+if config_load "$MODDIR/config.sh"; then
+    log_line service "config loaded: ENABLED=$ENABLED PKG=$PKG INTERVAL=$INTERVAL OOM_ADJ=$OOM_ADJ MIGRATE_UID_CGROUP=$MIGRATE_UID_CGROUP"
+else
+    log_line service "config load failed, using defaults: ENABLED=$ENABLED PKG=$PKG INTERVAL=$INTERVAL OOM_ADJ=$OOM_ADJ MIGRATE_UID_CGROUP=$MIGRATE_UID_CGROUP"
+fi
+
+log_line service "starting daemon (watchdog); ENABLED=$ENABLED (always start so ENABLED toggles work)"
+if start_daemon; then
+    _started=1
+    log_line service "daemon started (watchdog running)"
+else
+    _started=0
+    log_line service "daemon start failed"
+fi
+
+# 更新模块说明：版本、极硬开关、ENABLED、无 WebUI / 不拉起、详见 README
+_ver=$(sed -n 's/^version=//p' "$MODDIR/module.prop" 2>/dev/null | head -n1)
+[ -n "$_ver" ] || _ver="v4.0.0"
+case "$MIGRATE_UID_CGROUP" in
+    1) _hard="极硬开(MIGRATE_UID_CGROUP=1)";;
+    *) _hard="极硬关(MIGRATE_UID_CGROUP=$MIGRATE_UID_CGROUP)";;
+esac
+if [ "$_started" = "1" ]; then _daemon_txt="守护运行中"; else _daemon_txt="守护启动失败"; fi
+if [ "$ENABLED" = "1" ]; then _en_txt="启用"; else _en_txt="已停用(空闲并还原控制)"; fi
+_desc="$_ver | $_daemon_txt | $_hard | ENABLED=$ENABLED($_en_txt) | 无图形界面（仅 action.sh 命令行），不拉起 App | 详见 README"
+if set_module_description "$MODDIR/module.prop" "$_desc"; then
+    log_line service "module.prop description updated"
+else
+    log_line service "module.prop description update failed"
+fi
+
+exit 0

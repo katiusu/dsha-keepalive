@@ -1,23 +1,20 @@
 #!/system/bin/sh
-# dsha_keepalive - post-fs-data：只建基础结构，不主动拉起 app
-# 注意：此阶段 am/pm 可能尚未就绪，凡是阻塞动作都放到后台子 shell，绝拖慢开机
-
+# dsha_keepalive v4.0.0 - post-fs-data
+# 只建目录并清理轮次状态；不启动 App，也不启动守护。
 MODDIR=${0%/*}
-[ -f "$MODDIR/config.sh" ] && . "$MODDIR/config.sh"
-BASE=${BASE:-/data/local/DshaKeepalive}
-PKG=${PKG:-dsh.android.client}
-COMPONENT=${COMPONENT:-dsh.android.client/com.deepseekharness.app.ui.MainActivity}
-LOG=$BASE/Logs/keepalive.log
+[ "$MODDIR" = "$0" ] && MODDIR=.
+. "$MODDIR/common.sh"
 
-mkdir -p "$BASE/Logs" 2>/dev/null
-: >"$LOG" 2>/dev/null
+umask 077 2>/dev/null
+ensure_base
+: >"$KEEP_LOG" 2>/dev/null
+
+# 清理上一轮/本次开机的临时状态；保留 .orig_*、.app_uid、.cgroup_prefix（跨重启自愈/还原用）
+rm -f "$PAUSED_FILE" "$BASE/.seen" "$BASE/.daemon_mode" \
+    "$PIDFILE" "$WATCHDOG_PIDFILE" "$APPLOG_PIDFILE" "$BASE/.applog" 2>/dev/null
+rm -rf "$LOCK_DIR" 2>/dev/null
+
 date +%s >"$BASE/.boot_ts" 2>/dev/null
-echo 1 >"$BASE/.daemon_mode" 2>/dev/null
 
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] [post-fs-data] start, pkg=$PKG" >>"$LOG"
-
-# 开机不主动启动 app：清掉"见过 app"标记，等你手动打开后守护才启用拉起
-rm -f "$BASE/.seen" 2>/dev/null
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] [post-fs-data] auto-start disabled, .seen cleared" >>"$LOG"
-
+log_line post-fs-data "post-fs-data: base=$BASE, runtime state cleared (orig markers and cgroup memory kept); no app or daemon started"
 exit 0

@@ -1,251 +1,189 @@
 #!/system/bin/sh
-# dsha_keepalive · keepalived
-# 只做「不被打死」：oom 锁 / cgroup 解冻 / phantom 上限 / FGS 状态观察 / 系统白名单。
-# 不拉起 app，不启动容器，不 monkey —— 任何模式下都没有拉起路径。
-# dsha_keepalive v3 - keepalived：常驻 root 守护进程
-# 四道防线：phantom 限制解除 / 前台服务保持 / 进程 oom 锁 / 系统策略白名单
-# 用法：keepalived.sh [--once]
+# dsha_keepalive v4.0.0 - keepalived.sh
+# worker：每 INTERVAL 秒一轮。
+# 每轮：ensure_base/rotate_log -> 重载校验 config（失败保留旧值且只记一次）-> 模式判定
+#   disabled: ENABLED!=1；paused: .paused 存在；否则 active。
+# active: unfreeze_processes(UNFREEZE=1) -> protect_pids -> migrate_pids(MIGRATE=1) 或
+#   release_app(MIGRATE=0) -> unfreeze_processes(UNFREEZE=1) -> 自身 oom ->
+#   phantom_ensure+apply_policy（首次活跃/每 ~600s）/ check_policy_drift（每 ~60s 且 app 在线）。
+# 非 active: release_app + restore_control（不写 oom、不迁移、不调 apply_policy）。
+# 非 --once 时每 tick 按 OPT_LOGCAT 同步 app.log 采集（暂停/停用期间也保留采集）。
+# --once：只跑一轮后退出，不写/删 pid、不起停 logcat、不 sleep。任何模式都不启动 App。
 
-MODDIR=${0%/*}
-[ -f "$MODDIR/config.sh" ] && . "$MODDIR/config.sh"
-BASE=${BASE:-/data/local/DshaKeepalive}
-PKG=${PKG:-dsh.android.client}
-COMPONENT=${COMPONENT:-dsh.android.client/com.deepseekharness.app.ui.MainActivity}
-SERVICE=${SERVICE:-dsh.android.client/com.deepseekharness.app.HarnessService}
-SERVICE_ACTION=${SERVICE_ACTION:-com.deepseekharness.app.PREPARE_WEB_START}
-INTERVAL=${INTERVAL:-20}
-OOM_ADJ=${OOM_ADJ:--1000}
-OPT_LOGCAT=${OPT_LOGCAT:-1}
-DISABLE_PHANTOM_LIMIT=${DISABLE_PHANTOM_LIMIT:-1}
-FORCE_FGS=${FORCE_FGS:-1}
-FGS_COOLDOWN=${FGS_COOLDOWN:-600}
-UNFREEZE_CGROUP=${UNFREEZE_CGROUP:-1}
-MIGRATE_UID_CGROUP=${MIGRATE_UID_CGROUP:-0}
-OPT_DISABLE_DOZE=${OPT_DISABLE_DOZE:-0}
-RESTART_COOLDOWN=${RESTART_COOLDOWN:-45}
-START_ON_BOOT=${START_ON_BOOT:-0}
+MODDIR=${MODDIR:-$(cd "$(dirname "$0")" 2>/dev/null && pwd)}
+if [ -z "$MODDIR" ] || [ ! -f "$MODDIR/common.sh" ]; then
+    MODDIR=$(dirname "$0")
+fi
+if [ ! -f "$MODDIR/common.sh" ]; then
+    echo "keepalived.sh: common.sh not found in $MODDIR" >&2
+    exit 1
+fi
+. "$MODDIR/common.sh"
+
+CONFIG_FILE=$MODDIR/config.sh
+ONCE=0
+[ "${1:-}" = "--once" ] && ONCE=1
 
 VERSION=$(sed -n 's/^version=//p' "$MODDIR/module.prop" 2>/dev/null | head -n1)
 VERSION=${VERSION:-unknown}
-LOG=$BASE/Logs/keepalive.log
-STATE=$BASE/state
-PAUSED=$BASE/.paused
-mkdir -p "$BASE/Logs" 2>/dev/null
 
-log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [keepalived] $*" >>"$LOG"; }
-run() { "$@" >/dev/null 2>&1; }
+LAST_MODE=""
+LAST_APP=""
+FAIL_LOGGED=0
+POLICY_DONE=0
+SINCE_POLICY=0
+SINCE_DRIFT=0
+TICK=0
 
-rotate() {
-    [ -f "$LOG" ] || return 0
-    sz=$(wc -c <"$LOG" 2>/dev/null || echo 0)
-    [ "$sz" -gt 524288 ] && mv -f "$LOG" "$LOG.old"
-    return 0
-}
-
-# 主进程 pid：argv[0] 必须精确等于包名
-# 关键：不能用 cmdline 子串匹配，否则 "$PKG:shizuku" 子进程会被当成 app 还活着
-argv0() { tr '\0' '\n' <"/proc/$1/cmdline" 2>/dev/null | head -n1; }
-
-main_pid() {
-    for p in $(pidof "$PKG" 2>/dev/null); do
-        [ "$(argv0 "$p")" = "$PKG" ] && { echo "$p"; return 0; }
-    done
-    for d in /proc/[0-9]*; do
-        p=${d#/proc/}
-        [ "$p" = "$$" ] && continue
-        [ "$(argv0 "$p")" = "$PKG" ] && { echo "$p"; return 0; }
-    done
+# 重载配置；失败保留旧值；连续失败只记一次日志，恢复成功后重置标记
+_load_config() {
+    if config_load "$CONFIG_FILE" 2>/dev/null; then
+        FAIL_LOGGED=0
+        return 0
+    fi
+    if [ "$FAIL_LOGGED" = "0" ]; then
+        log_line keepalived "config load failed ($CONFIG_FILE); keeping defaults/previous values"
+        FAIL_LOGGED=1
+    fi
     return 1
 }
 
-# 要保护但不算 app 存活的附属进程：proot 容器 + :shizuku 子进程
-aux_pids() {
-    out=""
-    for p in $(pidof libproot.so 2>/dev/null); do out="$out $p"; done
-    for p in $(pidof "$PKG" 2>/dev/null); do
-        [ "$(argv0 "$p")" = "$PKG" ] || out="$out $p"
-    done
-    echo "$out"
-}
-
-find_pids() {
-    out=$(main_pid)
-    a=$(aux_pids)
-    [ -n "$a" ] && out="$out $a"
-    echo "$out" | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' '
-}
-
-app_uid() {
-    pid=$(pidof "$PKG" 2>/dev/null | cut -d' ' -f1)
-    [ -n "$pid" ] || return 1
-    set -- $(grep '^Uid:' "/proc/$pid/status" 2>/dev/null)
-    [ -n "$2" ] && echo "$2"
-}
-
-# 防线 1：解除 phantom process 限制（默认 32，超了 AM 会周期性 trim）
-disable_phantom() {
-    [ "$DISABLE_PHANTOM_LIMIT" = "1" ] || return 0
-    cur=$(dumpsys activity 2>/dev/null | grep -m1 "max_phantom_processes=")
-    case "$cur" in
-        *2147483647*) return 0 ;;
-    esac
-    run device_config put activity_manager max_phantom_processes 2147483647
-    run settings put global settings_enable_monitor_phantom_procs false
-    log "phantom limit cleared (was: ${cur#*=})"
-}
-
-# 防线 2：前台服务检测（只观察，绝不 am start）
-#   本模块不提供任何拉起能力：服务不在前台时仅记录日志，由用户自行决定是否打开 app。
-FGS_LAST=0
-ensure_fgs() {
-    [ "$FORCE_FGS" = "1" ] || return 0
-    out=$(dumpsys activity services "$PKG" 2>/dev/null)
-    case "$out" in
-        *"isForeground=true"*) FGS_STATE="foreground" ; return 0 ;;
-        *HarnessService*)     FGS_STATE="service-only" ; return 0 ;;
-        *)                    FGS_STATE="absent" ; return 0 ;;
-    esac
-}
-
-# 防线 3：进程 oom 锁 + cgroup 解冻
-protect_procs() {
-    for p in $1; do
-        [ -d "/proc/$p" ] || continue
-        cur=$(cat "/proc/$p/oom_score_adj" 2>/dev/null)
-        [ "$cur" = "$OOM_ADJ" ] || echo "$OOM_ADJ" >"/proc/$p/oom_score_adj" 2>/dev/null
-    done
-    [ "$UNFREEZE_CGROUP" = "1" ] || return 0
-    uid=$(app_uid)
-    [ -n "$uid" ] || return 0
-    for f in /sys/fs/cgroup/uid_"$uid"/cgroup.freeze /sys/fs/cgroup/uid_"$uid"/pid_*/cgroup.freeze; do
-        [ -e "$f" ] || continue
-        [ "$(cat "$f" 2>/dev/null)" = "0" ] || echo 0 >"$f" 2>/dev/null
-    done
-}
-
-# 极硬模式：把 app 进程迁出 uid cgroup（AM 的 killProcessGroup / force-stop 打不到）
-migrate_cgroup() {
-    [ "$MIGRATE_UID_CGROUP" = "1" ] || return 0
-    for p in $1; do
-        [ -d "/proc/$p" ] || continue
-        cur=$(cat "/proc/$p/cgroup" 2>/dev/null)
-        case "$cur" in
-            *uid_0*) continue ;;
-        esac
-        printf '%s' "$p" >/sys/fs/cgroup/uid_0/cgroup.procs 2>/dev/null &&
-            log "migrated pid $p -> uid_0 cgroup"
-    done
-}
-
-# 防线 4：系统层白名单
-apply_policy() {
-    run cmd appops set "$PKG" RUN_IN_BACKGROUND allow
-    run cmd appops set "$PKG" RUN_ANY_IN_BACKGROUND allow
-    run cmd appops set "$PKG" START_FOREGROUND allow
-    run cmd appops set "$PKG" BOOT_COMPLETED allow
-    run cmd appops set "$PKG" WAKE_LOCK allow
-    run dumpsys deviceidle whitelist "+$PKG"
-    run am set-standby-bucket "$PKG" active
-    run cmd power set-adaptive-power-saver-enabled false
-    [ "$OPT_DISABLE_DOZE" = "1" ] && run dumpsys deviceidle disable
-    log "policy applied"
-}
-
-write_state() {
-    alive="down"
-    mpid=$(main_pid)
-    [ -n "$mpid" ] && alive="up"
-    boot_ts=$(cat "$BASE/.boot_ts" 2>/dev/null || echo 0)
-    now=$(date +%s)
-    up=$((now - boot_ts))
-    fgs="no"
-    dumpsys activity services "$PKG" 2>/dev/null | grep -q "isForeground=true" && fgs="yes"
-    ph=$(dumpsys activity 2>/dev/null | grep -m1 "max_phantom_processes=")
-    cat >"$STATE" <<EOF
-pkg=$PKG
-ver=$VERSION
-ts=$now
-uptime_s=$up
-app=$alive
-app_pid=$mpid
-fgs=$fgs
-pids=$(find_pids)
-restarts=$RESTARTS
-launch=disabled
-paused=$( [ -f "$PAUSED" ] && echo yes || echo no )
-phantom=${ph#*=}
-interval=$INTERVAL
-pid=$KEEPALIVED_PID
-EOF
-}
-
-start_logcat() {
-    [ "$OPT_LOGCAT" = "1" ] || return 0
-    logcat -b main,system,events -v time 2>/dev/null |
-        grep -iE "dsh|lmkd|lowmemorykiller|am_kill|am_proc_died|powerkeeper|anr|force-stop" \
-            >>"$BASE/Logs/app.log" 2>/dev/null &
-    LOGCAT_PID=$!
-    log "logcat collector PID $LOGCAT_PID"
-}
-
-stop_logcat() { [ -n "$LOGCAT_PID" ] && kill "$LOGCAT_PID" 2>/dev/null; }
 cleanup() {
-    stop_logcat
-    log "keepalived exiting"
+    trap '' INT TERM HUP
+    local _pf
+    [ -n "${SLEEP_PID:-}" ] && kill "$SLEEP_PID" 2>/dev/null
+    log_line keepalived "keepalived exiting (pid=$$)"
+    stop_applog
+    release_app
+    restore_control
+    _pf=$(cat "$PIDFILE" 2>/dev/null | tr -d '\r\n')
+    if [ "$_pf" = "$$" ]; then
+        rm -f "$PIDFILE" 2>/dev/null
+    fi
     exit 0
 }
+
+run_tick() {
+    local _pids _mpid _mode _app
+    TICK=$((TICK + 1))
+    ensure_base
+    rotate_log "$KEEP_LOG"
+    _load_config
+
+    if [ "$ENABLED" != "1" ]; then
+        _mode=disabled
+    elif [ -f "$PAUSED_FILE" ]; then
+        _mode=paused
+    else
+        _mode=active
+    fi
+    if [ "$_mode" != "$LAST_MODE" ]; then
+        if [ -z "$LAST_MODE" ]; then
+            case "$_mode" in
+                active)   log_line keepalived "mode=active";;
+                paused)   log_line keepalived "mode=paused ($PAUSED_FILE present)";;
+                disabled) log_line keepalived "mode=disabled (ENABLED=$ENABLED)";;
+            esac
+        else
+            log_line keepalived "mode change: $LAST_MODE -> $_mode"
+        fi
+        LAST_MODE=$_mode
+    fi
+
+    _mpid=$(main_pid) || _mpid=""
+    _pids=$(find_pids)
+    if [ -n "$_mpid" ]; then
+        _app=up
+    else
+        _app=down
+    fi
+    if [ "$_app" != "$LAST_APP" ]; then
+        if [ "$_app" = "up" ]; then
+            log_line keepalived "app online (pid=$_mpid)"
+        else
+            log_line keepalived "app gone (main pid missing)"
+        fi
+        LAST_APP=$_app
+    fi
+
+    if [ "$_mode" = "active" ]; then
+        # 先按当前 cgroup 路径解冻，再锁 OOM / 迁移；迁移后再按新路径解冻一次
+        if [ "$UNFREEZE_CGROUP" = "1" ] && [ -n "$_pids" ]; then
+            unfreeze_processes "$_pids"
+        fi
+        if [ -n "$_pids" ]; then
+            protect_pids "$_pids"
+        fi
+        if [ "$MIGRATE_UID_CGROUP" = "1" ]; then
+            migrate_pids
+        else
+            release_app
+        fi
+        if [ "$UNFREEZE_CGROUP" = "1" ] && [ -n "$_pids" ]; then
+            unfreeze_processes "$_pids"
+        fi
+        # worker 自身 oom（仅在 oom_score_adj 存在时尝试；测试 fake proc 下通常不存在）
+        if [ -e "$PROC_ROOT/$$/oom_score_adj" ]; then
+            printf '%s\n' "$OOM_ADJ" >"$PROC_ROOT/$$/oom_score_adj" 2>/dev/null || true
+        fi
+        if [ "$POLICY_DONE" = "0" ] || [ "$SINCE_POLICY" -ge 600 ]; then
+            phantom_ensure
+            apply_policy
+            rotate_log "$KEEP_LOG"
+            POLICY_DONE=1
+            SINCE_POLICY=0
+            SINCE_DRIFT=0
+        fi
+        if [ -n "$_mpid" ] && [ "$SINCE_DRIFT" -ge 60 ]; then
+            check_policy_drift
+            SINCE_DRIFT=0
+        fi
+    else
+        release_app
+        restore_control
+        POLICY_DONE=0
+    fi
+
+    if [ "$ONCE" = "0" ]; then
+        sync_applog
+    fi
+
+    SINCE_POLICY=$((SINCE_POLICY + INTERVAL))
+    SINCE_DRIFT=$((SINCE_DRIFT + INTERVAL))
+    return 0
+}
+
+if [ "$ONCE" = "1" ]; then
+    config_defaults
+    run_tick
+    log_line keepalived "one-shot done"
+    exit 0
+fi
+
+# ---- daemon 模式 ----
+ensure_base
+config_defaults
+_load_config
+
+# 已有 worker 在跑则不重复启动（只看 PIDFILE 指向的进程；不用 list_script_pids，
+# 避免 command substitution 子 shell 继承 cmdline 导致把自己当成另一个 worker）
+_existing=$(cat "$PIDFILE" 2>/dev/null | tr -d '\r\n')
+if [ -n "$_existing" ] && [ "$_existing" != "$$" ] && pid_is_script "$_existing" "$MODDIR/keepalived.sh"; then
+    log_line keepalived "another worker is already running (pid $_existing), exiting"
+    exit 0
+fi
+
 trap cleanup INT TERM HUP
 
-ONCE=0
-[ "$1" = "--once" ] && ONCE=1
+atomic_write "$PIDFILE" "$$" || true
+log_line keepalived "keepalived start (version=$VERSION pid=$$ pkg=$PKG interval=${INTERVAL}s oom=$OOM_ADJ migrate=$MIGRATE_UID_CGROUP)"
 
-rotate
-KEEPALIVED_PID=$$
-echo "$KEEPALIVED_PID" >"$BASE/keepalived.pid" 2>/dev/null
-echo "$OOM_ADJ" >/proc/$$/oom_score_adj 2>/dev/null
-log "=== keepalived v3 start (pid=$KEEPALIVED_PID pkg=$PKG interval=${INTERVAL}s oom=$OOM_ADJ once=$ONCE) ==="
-
-RESTARTS=0
-was_up=0
-FGS_STATE="unknown"
-disable_phantom
-apply_policy
-pids=$(find_pids)
-[ -n "$pids" ] && { protect_procs "$pids"; migrate_cgroup "$pids"; }
-ensure_fgs
-[ "$ONCE" = "0" ] && start_logcat
-
-tick=0
-while true; do
-    # 用户暂停防护（action.sh pause）：一律不拉起、不锁、不刷策略
-    if [ -f "$PAUSED" ]; then
-        write_state
-        sleep "$INTERVAL"
-        continue
-    fi
-    mpid=$(main_pid)
-    if [ -n "$mpid" ]; then
-        pids=$(find_pids)
-        protect_procs "$pids"
-        migrate_cgroup "$pids"
-        ensure_fgs
-    else
-        # 拉起已彻底移除（v3.3.0）：app 不在就只记录，等你自己打开。
-        [ "$was_up" = "1" ] && log "app gone (main pid missing) -> 不拉起，仅记录"
-        FGS_STATE="absent"
-    fi
-    was_up=$( [ -n "$mpid" ] && echo 1 || echo 0 )
-    tick=$((tick + 1))
-    # 每 10 分钟重刷系统策略（厂商 powerkeeper 会自愈）
-    [ $((tick % 30)) -eq 0 ] && {
-        apply_policy
-        disable_phantom
-    }
-    [ $((tick % 3)) -eq 0 ] && sh "$MODDIR/webroot/ctl.sh" status >/dev/null 2>&1 &
-    write_state
-    [ "$ONCE" = "1" ] && {
-        log "one-shot done"
-        cleanup
-    }
-    sleep "$INTERVAL"
+while :; do
+    run_tick
+    # 1 秒粒度累计到 INTERVAL，TERM/INT/HUP 可在 1 秒内触发 cleanup
+    _sec=0
+    while [ "$_sec" -lt "$INTERVAL" ]; do
+        sleep_interruptible 1
+        _sec=$((_sec + 1))
+    done
 done

@@ -1,34 +1,38 @@
-# dsha_keepalive 运行参数（v3）
-# 0 = 模块整体停用（等同 pause），1 = 正常
+# dsha_keepalive 配置（v4.0.0）
+# 修改后无需重启：守护每 20 秒重读本文件并校验；非法配置整体拒绝（保留上一份有效配置）并写入日志。
+# 所有开关：1 = 开，0 = 关。
+# 本模块绝不拉起 App；App 不在时只记日志。
+
+# 1 = 正常防护；0 = 模块停用（等同暂停：释放迁移、还原控制，守护保留并等待改回 1）
 ENABLED=1
 
+# 目标应用（DSHA 专用；一般不需要改）
 PKG=dsh.android.client
-COMPONENT=dsh.android.client/com.deepseekharness.app.ui.MainActivity
-SERVICE=dsh.android.client/com.deepseekharness.app.HarnessService
-SERVICE_ACTION=com.deepseekharness.app.PREPARE_WEB_START
 
-INTERVAL=20          # 守护轮询间隔（秒）
-OOM_ADJ=-1000        # 进程 oom_score_adj；-1000 = LMK/内核 OOM 免疫
+# 守护轮询间隔（秒，整数 5–3600）
+INTERVAL=20
 
-DAEMON_MODE=1        # 1 = 常驻 daemon；0 = 只跑一次策略
-OPT_LOGCAT=1         # 1 = 抓 logcat（lmkd/am_kill/powerkeeper/anr）到 Logs/app.log
+# 受保护进程的 oom_score_adj（整数 -1000..1000；-1000 = LMK/内核 OOM 免疫）
+OOM_ADJ=-1000
 
-# --- 关键防线 ---
-# 1 = 解除 ActivityManager 的 phantom process 限制（本机 max_phantom_processes=32，
-#     正是日志里 "Trimming phantom processes" 的来源，会连带杀掉容器里的 sh）
+# 解除 ActivityManager 的 phantom process 限制（默认 32，会连带杀掉容器里的 sh）
 DISABLE_PHANTOM_LIMIT=1
-# 1 = 观察 FGS 是否在前台（只记录到状态文件，不做任何拉起）
-FORCE_FGS=1
-# 保留字段（历史上用于 FGS 拉起冷却；现已无拉起路径，仅兼容旧配置）
-FGS_COOLDOWN=600
-# 1 = 持续把 app 的 cgroup 解冻（本机 use_freezer=false，仅作兜底）
-UNFREEZE_CGROUP=1
-# 1 = 极硬模式：把 app 进程迁出 uid_10227 cgroup 到 uid_0
-#     效果：AM 的 killProcessGroup / am force-stop 打不到它
-#     代价：系统"强行停止"、部分安全/统计逻辑会失准，默认关闭
-MIGRATE_UID_CGROUP=0
 
-OPT_DISABLE_DOZE=0   # 1 = 关整机 Doze（激进）
-# 本模块没有任何拉起路径：不开 app、不起容器、不 monkey。
-# 行为约定：app 不在时只写日志，等你自己打开 —— 任何模式（含极硬模式）都成立。
-BASE=/data/local/DshaKeepalive
+# 持续把 DSHA 进程所在 cgroup 里的 freeze 置 0（本机 use_freezer=false，仅作兜底）
+UNFREEZE_CGROUP=1
+
+# 极硬模式（默认开）：把 DSHA 进程迁出 App uid cgroup，使 AM 的 killProcessGroup / force-stop 打不到
+# 代价：迁移期间系统「强行停止」对该 App 无效；action.sh stop/pause/卸载/ENABLED=0 会迁回
+# 仅支持 cgroup v2；按 /proc/<pid>/cgroup 派生 uid_0 兄弟 cgroup，失败回退根 cgroup 并记日志
+MIGRATE_UID_CGROUP=1
+
+# 1 = 关整机 Doze（激进，默认关）
+OPT_DISABLE_DOZE=0
+
+# 1 = 关整机自适应省电（全局副作用；默认 0，仅做 App 级豁免）
+# 开启前记录原值，暂停/停用/卸载/改回 0 时还原
+OPT_GLOBAL_POWER=0
+
+# 1 = 用单个 logcat 进程采集 lmkd/am_kill/am_proc_died/powerkeeper 等日志到 Logs/app.log
+# 由 logcat 自带轮转（-r 512 -n 1，约 512KiB 一份）；0 = 停止采集
+OPT_LOGCAT=1
