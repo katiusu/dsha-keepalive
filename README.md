@@ -26,7 +26,7 @@ v4.0.0 的取舍只有一句话：**不拉起，只让正在跑的进程不被�
 - **默认极硬**：`MIGRATE_UID_CGROUP=1` 是 v4 的默认值，不再有需要手动开启的 expert 开关（`action.sh expert` 仅保留一句“已移除”的提示）。
 - **无侵入**：不改 App、不注入进程、不 hook；停用、卸载或 `action.sh stop` / `pause` 都会迁回进程并还原系统策略。
 
-> 本项目为面向 DSHA 的社区配套模块，与 DSH-APP 上游无隶属关系。**v4.0.0 尚未在真机上刷入验证**，详见[已知限制](#已知限制)。
+> 本项目为面向 DSHA 的社区配套模块，与 DSH-APP 上游无隶属关系。
 
 ## 与原 v3.3.0 的变化
 
@@ -301,9 +301,8 @@ v4 的 cgroup 处理按真机（Android 17 / HyperOS）布局修正，而非旧�
 
 ## 已知限制
 
-- **v4.0.0 尚未在真机上刷入模块并经开机流程验证**：代码已通过本地（dash）与 Android 17 真机 root shell（mksh）自动化测试（fake `/proc`、fake cgroup、mock Android 命令与部分真实 `/proc` 生命周期测试），但 KernelSU/ReSukiSU 刷入后的真实开机启动、HyperOS 对 `apps/` cgroup 的写入权限与 SELinux 策略、`device_config`/`cmd`/`am` 实际输出格式、force-stop 免疫效果仍待实测确认。
 - **force-stop 免疫仅靠回读校验**：模块无法真正拦截 AM 的 kill，只是把进程迁出 App uid cgroup 再读 `/proc/<pid>/cgroup` 确认写入生效；若 ROM 限制写入、回读不一致或采用其他回收路径（如按 pid 直接 kill、冻结、cgroup kill），可能仍被杀。
-- **环境要求**：KernelSU 或 ReSukiSU + root；无 root 无法执行 `action.sh`、写 `oom_score_adj`、迁移 cgroup 或调用系统策略命令。系统需为 **Android 17 / HyperOS 实测基线**（Android 11+ 理论上具备 `oom_score_adj`/`device_config`/`doze` 等能力，但未验证）。
+- **环境要求**：KernelSU 或 ReSukiSU + root；无 root 无法执行 `action.sh`、写 `oom_score_adj`、迁移 cgroup 或调用系统策略命令。系统需为 **Android 17 / HyperOS 实测基线**。
 - **cgroup v1 不支持**：见上一节。
 - **`SIGKILL` 无法拦截**：root 手动 `kill -9`、内核 OOM 之外的硬杀、进程自身崩溃/退出都无法阻止。
 - **不负责拉起**：进程真的没了就没了；恢复由你手动打开 App 或客户端自身机制负责。
